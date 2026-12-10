@@ -8,7 +8,7 @@ use elliptic_curve::ops::{
 };
 
 use crate::{
-    GOLDILOCKS_BASE_POINT, MontgomeryPoint, U57, U448,
+    GOLDILOCKS_BASE_POINT, MontgomeryPoint, U57,
     curve::{
         scalar_mul::variable_base,
         twedwards::{
@@ -20,7 +20,7 @@ use crate::{
         affine::{AffinePoint, PointBytes},
         scalar::EdwardsScalar,
     },
-    field::{ConstMontyType, FieldElement},
+    field::FieldElement,
 };
 use elliptic_curve::{
     BatchNormalize, CurveGroup, Error, Generate,
@@ -444,7 +444,13 @@ impl EdwardsPoint {
         }
         .map(|f| f);
 
-        TwistedExtensiblePoint { X, Y, Z, T1, T2 }
+        TwistedExtensiblePoint {
+            X,
+            Y,
+            Z,
+            T1: T1.relax(),
+            T2: T2.relax(),
+        }
     }
 
     /// Compute the negation of this point's `x`-coordinate.
@@ -481,13 +487,13 @@ impl EdwardsPoint {
     // See https://eprint.iacr.org/2022/1164.
     #[must_use]
     pub fn is_torsion_free(&self) -> Choice {
-        const A: FieldElement = FieldElement(ConstMontyType::new(&U448::from_be_hex(
+        const A: FieldElement = FieldElement::from_be_hex(
             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffffffffffffffffffffffffffffffffffffffffffffffffeceaf",
-        )));
-        const A1: FieldElement = FieldElement(ConstMontyType::new(&U448::from_u64(156320)));
-        const MINUS_SQRT_B1: FieldElement = FieldElement(ConstMontyType::new(&U448::from_be_hex(
+        );
+        const A1: FieldElement = FieldElement::from_u64(156320);
+        const MINUS_SQRT_B1: FieldElement = FieldElement::from_be_hex(
             "749a7410536c225f1025ca374176557d7839611d691caad26d74a1fca5cfad15f196642c0a4484b67f321025577cc6b5a6f443c2eaa36327",
-        )));
+        );
 
         let mut e = self.X * (self.Z - self.Y);
         let ee = e.square();

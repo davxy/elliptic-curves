@@ -3,7 +3,7 @@
 
 use super::affine::AffinePoint;
 use super::extended::ExtendedPoint;
-use crate::field::FieldElement;
+use crate::field::{FieldElement, LooseFieldElement};
 use subtle::{Choice, ConstantTimeEq};
 
 /// This is the representation that we will do most of the group operations on.
@@ -16,8 +16,8 @@ pub struct ExtensiblePoint {
     pub(crate) X: FieldElement,
     pub(crate) Y: FieldElement,
     pub(crate) Z: FieldElement,
-    pub(crate) T1: FieldElement,
-    pub(crate) T2: FieldElement,
+    pub(crate) T1: LooseFieldElement,
+    pub(crate) T2: LooseFieldElement,
 }
 
 impl ConstantTimeEq for ExtensiblePoint {
@@ -48,8 +48,8 @@ impl ExtensiblePoint {
         X: FieldElement::ZERO,
         Y: FieldElement::ONE,
         Z: FieldElement::ONE,
-        T1: FieldElement::ZERO,
-        T2: FieldElement::ONE,
+        T1: FieldElement::ZERO.relax(),
+        T2: FieldElement::ONE.relax(),
     };
 
     /// Doubles a point
@@ -58,11 +58,12 @@ impl ExtensiblePoint {
         let A = self.X.square();
         let B = self.Y.square();
         let C = self.Z.square().double();
-        let D = -A;
-        let E = (self.X + self.Y).square() - A - B;
-        let G = D + B;
-        let F = G - C;
-        let H = D - B;
+        let A_plus_B = A + B;
+        let E = self.X.add_loose(&self.Y).square().sub_loose(&A_plus_B);
+        let G = B - A;
+        let F = G.sub_loose(&C);
+        let G = G.relax();
+        let H = A_plus_B.neg_loose();
         ExtensiblePoint {
             X: E * F,
             Y: G * H,

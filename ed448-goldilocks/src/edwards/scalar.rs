@@ -150,6 +150,63 @@ mod test {
         assert_eq!(a.square(), expected_a_squared)
     }
 
+    fn assert_products_are_remainders(lhs: U448, rhs: U448) {
+        let remainder = |wide| U448::rem_wide_vartime(wide, ORDER.as_nz_ref());
+        let lhs_scalar = EdwardsScalar::from_uint_unchecked(lhs);
+        let rhs_scalar = EdwardsScalar::from_uint_unchecked(rhs);
+
+        assert_eq!(
+            (lhs_scalar * rhs_scalar).scalar,
+            remainder(lhs.widening_mul(&rhs))
+        );
+        assert_eq!(lhs_scalar.square().scalar, remainder(lhs.widening_square()));
+    }
+
+    /// The product has no division: it does two Montgomery products. A wrong constant gives
+    /// a value that is not the remainder of the wide product. `from_uint_unchecked` and
+    /// `IndexMut` accept values that are not below the order, and the product must reduce
+    /// these values also.
+    #[property_test]
+    fn products_are_remainders(lhs: [u8; 56], rhs: [u8; 56]) {
+        let (lhs, rhs) = (U448::from_le_slice(&lhs), U448::from_le_slice(&rhs));
+        let reduced = |integer: U448| integer.rem_vartime(ORDER.as_nz_ref());
+
+        assert_products_are_remainders(lhs, rhs);
+        assert_products_are_remainders(reduced(lhs), rhs);
+        assert_products_are_remainders(lhs, reduced(rhs));
+        assert_products_are_remainders(reduced(lhs), reduced(rhs));
+    }
+
+    /// The same check at the limits: the multiples of the order that 448 bits can hold, the
+    /// largest integer, and the two constants of the Montgomery form.
+    #[test]
+    fn products_of_edge_values_are_remainders() {
+        let order = *ORDER.as_ref();
+        let two_to_448 = U448::MAX.rem_vartime(ORDER.as_nz_ref()) + U448::ONE;
+        let edge_values = [
+            U448::ZERO,
+            U448::ONE,
+            U448::from_u8(2),
+            order - U448::ONE,
+            order,
+            order + U448::ONE,
+            order + order,
+            order + order + order,
+            order + order + order + order,
+            U448::ONE << 446,
+            U448::ONE << 447,
+            U448::MAX,
+            two_to_448,
+            two_to_448.mul_mod(&two_to_448, ORDER.as_nz_ref()),
+        ];
+
+        for lhs in edge_values {
+            for rhs in edge_values {
+                assert_products_are_remainders(lhs, rhs);
+            }
+        }
+    }
+
     #[test]
     fn test_sanity_check_index_mut() {
         let mut x = EdwardsScalar::ONE;

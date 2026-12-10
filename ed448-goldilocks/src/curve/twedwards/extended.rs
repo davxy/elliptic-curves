@@ -84,10 +84,11 @@ impl ExtendedPoint {
         let B = self.Y * other.Y;
         let C = self.T * other.T * FieldElement::TWISTED_D;
         let D = self.Z * other.Z;
-        let E = (self.X + self.Y) * (other.X + other.Y) - A - B;
-        let F = D - C;
-        let G = D + C;
         let H = B + A;
+        let E = (self.X.add_loose(&self.Y) * other.X.add_loose(&other.Y)).sub_loose(&H);
+        let F = D.sub_loose(&C);
+        let G = D.add_loose(&C);
+        let H = H.relax();
         ExtensiblePoint {
             X: E * F,
             Y: G * H,
@@ -105,10 +106,11 @@ impl ExtendedPoint {
         let B = self.Y * other.Y;
         let C = self.T * other.T * FieldElement::TWISTED_D;
         let D = self.Z * other.Z;
-        let E = (self.X + self.Y) * (other.Y - other.X) + A - B;
-        let F = D + C;
-        let G = D - C;
         let H = B - A;
+        let E = (self.X.add_loose(&self.Y) * other.Y.sub_loose(&other.X)).sub_loose(&H);
+        let F = D.add_loose(&C);
+        let G = D.sub_loose(&C);
+        let H = H.relax();
         ExtensiblePoint {
             X: E * F,
             Y: G * H,
@@ -121,13 +123,13 @@ impl ExtendedPoint {
     /// Adds an extensible point to an AffineNiels point
     /// Returns an Extensible point
     pub fn add_affine_niels(&self, other: AffineNielsPoint) -> ExtensiblePoint {
-        let A = other.y_minus_x * (self.Y - self.X);
-        let B = other.y_plus_x * (self.X + self.Y);
+        let A = other.y_minus_x.relax() * self.Y.sub_loose(&self.X);
+        let B = other.y_plus_x.relax() * self.X.add_loose(&self.Y);
         let C = other.td * self.T;
-        let D = B + A;
-        let E = B - A;
-        let F = self.Z - C;
-        let G = self.Z + C;
+        let D = B.add_loose(&A);
+        let E = B.sub_loose(&A);
+        let F = self.Z.sub_loose(&C);
+        let G = self.Z.add_loose(&C);
         ExtensiblePoint {
             X: E * F,
             Y: G * D,
@@ -146,13 +148,13 @@ impl ExtendedPoint {
         // This is the only step which makes it different than adding an AffineNielsPoint
         let Z = self.Z * other.Z;
 
-        let A = (self.Y - self.X) * other.Y_minus_X;
-        let B = (self.Y + self.X) * other.Y_plus_X;
+        let A = self.Y.sub_loose(&self.X) * other.Y_minus_X.relax();
+        let B = self.Y.add_loose(&self.X) * other.Y_plus_X.relax();
         let C = other.Td * self.T;
-        let D = B + A;
-        let E = B - A;
-        let F = Z - C;
-        let G = Z + C;
+        let D = B.add_loose(&A);
+        let E = B.sub_loose(&A);
+        let F = Z.sub_loose(&C);
+        let G = Z.add_loose(&C);
         ExtensiblePoint {
             X: E * F,
             Y: G * D,
@@ -168,8 +170,8 @@ impl ExtendedPoint {
             X: self.X,
             Y: self.Y,
             Z: self.Z,
-            T1: self.T,
-            T2: FieldElement::ONE,
+            T1: self.T.relax(),
+            T2: FieldElement::ONE.relax(),
         }
     }
 
@@ -242,8 +244,10 @@ impl ExtendedPoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::curve::scalar_mul::variable_base;
     use crate::curve::twedwards::affine::AffinePoint;
-    use crate::{GOLDILOCKS_BASE_POINT, TWISTED_EDWARDS_BASE_POINT};
+    use crate::{EdwardsScalar, GOLDILOCKS_BASE_POINT, TWISTED_EDWARDS_BASE_POINT};
+    use rand_core::SeedableRng;
 
     fn hex_to_field(hex: &'static str) -> FieldElement {
         assert_eq!(hex.len(), 56 * 2);
@@ -316,5 +320,56 @@ mod tests {
         let neg_a = a.negate();
 
         assert!(a.add_extended(&neg_a) == ExtensiblePoint::IDENTITY);
+    }
+
+    /// The addition formulas and the double keep some sums without a carry, and the affine
+    /// addition law is an independent formula with no such sums. The result must also be a
+    /// valid extended point, because the comparison of affine points does not read `T`.
+    #[test]
+    fn formulas_agree_with_the_affine_law() {
+        let mut rng = chacha20::ChaCha8Rng::seed_from_u64(448);
+        // Multiples of the generator have an odd order, and the affine law has no exception
+        // for such points.
+        let mut random_point = || {
+            let scalar = EdwardsScalar::random(&mut rng);
+            variable_base(&ExtendedPoint::GENERATOR, &scalar).to_extended()
+        };
+
+        let is_valid = |point: ExtensiblePoint| point.to_extended().is_on_curve().unwrap_u8() == 1;
+        assert!(is_valid(ExtensiblePoint::IDENTITY));
+
+        for _ in 0..16 {
+            let (first, second) = (random_point(), random_point());
+            assert!(is_valid(first.to_extensible()));
+            let pairs = [
+                (first, second),
+                (first, first),
+                (first, first.negate()),
+                (first, ExtendedPoint::IDENTITY),
+                (ExtendedPoint::IDENTITY, second),
+            ];
+            for (lhs, rhs) in pairs {
+                let lhs_affine = lhs.to_extensible().to_affine();
+                let rhs_affine = rhs.to_extensible().to_affine();
+                let sum = lhs_affine.add(&rhs_affine);
+                let rhs_niels = AffineNielsPoint {
+                    y_plus_x: (rhs_affine.y + rhs_affine.x).div_by_2(),
+                    y_minus_x: (rhs_affine.y - rhs_affine.x).div_by_2(),
+                    td: rhs_affine.x * rhs_affine.y * FieldElement::TWISTED_D,
+                };
+
+                let results = [
+                    (lhs.add_extended(&rhs), sum),
+                    (lhs.sub_extended(&rhs), lhs_affine.add(&rhs_affine.negate())),
+                    (lhs.add_projective_niels(&rhs.to_projective_niels()), sum),
+                    (lhs.add_affine_niels(rhs_niels), sum),
+                    (lhs.to_extensible().double(), lhs_affine.add(&lhs_affine)),
+                ];
+                for (result, expected) in results {
+                    assert_eq!(result.to_affine(), expected);
+                    assert!(is_valid(result));
+                }
+            }
+        }
     }
 }

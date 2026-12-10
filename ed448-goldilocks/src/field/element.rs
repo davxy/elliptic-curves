@@ -2,7 +2,6 @@ use core::fmt::{self, Debug, Display, Formatter, LowerHex, UpperHex};
 use core::iter::{Product, Sum};
 use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
-use super::{ConstMontyType, MODULUS};
 use crate::{
     AffinePoint, Decaf448, DecafPoint, Ed448, EdwardsPoint,
     curve::twedwards::extended::ExtendedPoint as TwistedExtendedPoint,
@@ -11,9 +10,9 @@ use elliptic_curve::{
     Field,
     array::Array,
     bigint::{
-        NonZero, U448, U704, Zero,
+        NonZero, Odd, U448, U704, Word,
         consts::{U28, U56, U84, U88},
-        modular::ConstMontyParams,
+        cpubits,
     },
     ops::{BatchInvert, Reduce},
     zeroize::DefaultIsZeroes,
@@ -25,30 +24,86 @@ use subtle::{
     CtOption,
 };
 
-#[derive(Clone, Copy, Default)]
-pub struct FieldElement(pub(crate) ConstMontyType);
+cpubits! {
+    32 => {
+        use fiat_crypto::p448_solinas_32::*;
+        const LIMBS: usize = 16;
+    }
+    64 => {
+        use fiat_crypto::p448_solinas_64::*;
+        const LIMBS: usize = 8;
+    }
+}
+
+const MODULUS: Odd<U448> = Odd::<U448>::from_be_hex(
+    "fffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+);
+
+/// One field value has more than one limb form, so only `to_bytes` gives a unique form.
+#[derive(Clone, Copy)]
+pub struct FieldElement(fiat_p448_tight_field_element);
+
+/// A sum or a difference before the carry. Only a product, a square or a carry accepts it.
+#[derive(Clone, Copy)]
+pub struct LooseFieldElement(fiat_p448_loose_field_element);
+
+impl Debug for LooseFieldElement {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "LooseFieldElement({:x})", self.carry())
+    }
+}
+
+impl LooseFieldElement {
+    fn carry(&self) -> FieldElement {
+        let mut tight = fiat_p448_tight_field_element([0; LIMBS]);
+        fiat_p448_carry(&mut tight, &self.0);
+        FieldElement(tight)
+    }
+
+    pub(crate) fn square(&self) -> FieldElement {
+        let mut square = fiat_p448_tight_field_element([0; LIMBS]);
+        fiat_p448_carry_square(&mut square, &self.0);
+        FieldElement(square)
+    }
+}
+
+impl Mul for LooseFieldElement {
+    type Output = FieldElement;
+
+    fn mul(self, other: LooseFieldElement) -> FieldElement {
+        let mut product = fiat_p448_tight_field_element([0; LIMBS]);
+        fiat_p448_carry_mul(&mut product, &self.0, &other.0);
+        FieldElement(product)
+    }
+}
+
+impl Default for FieldElement {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
 
 impl Display for FieldElement {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{:x}", self.0.retrieve())
+        write!(f, "{:x}", self.to_uint())
     }
 }
 
 impl Debug for FieldElement {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "FieldElement({:x})", self.0.retrieve())
+        write!(f, "FieldElement({:x})", self.to_uint())
     }
 }
 
 impl LowerHex for FieldElement {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{:x}", self.0.retrieve())
+        write!(f, "{:x}", self.to_uint())
     }
 }
 
 impl UpperHex for FieldElement {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{:X}", self.0.retrieve())
+        write!(f, "{:X}", self.to_uint())
     }
 }
 
@@ -56,13 +111,14 @@ impl BatchInvert for FieldElement {}
 
 impl ConstantTimeEq for FieldElement {
     fn ct_eq(&self, other: &Self) -> Choice {
-        self.0.ct_eq(&other.0)
+        self.to_bytes().ct_eq(&other.to_bytes())
     }
 }
 
 impl ConditionallySelectable for FieldElement {
     fn conditional_select(a: &Self, b: &Self, choice: Choice) -> Self {
-        Self(ConstMontyType::conditional_select(&a.0, &b.0, choice))
+        let limbs = <[Word; LIMBS]>::conditional_select(&a.0.0, &b.0.0, choice);
+        Self(fiat_p448_tight_field_element(limbs))
     }
 }
 
@@ -86,7 +142,7 @@ impl Reduce<Array<u8, U84>> for FieldElement {
 
         let bytes =
             <[u8; 56]>::try_from(&num.to_le_bytes()[..56]).expect("slice is the wrong length");
-        FieldElement(ConstMontyType::new(&U448::from_le_slice(&bytes)))
+        FieldElement::from_bytes(&bytes)
     }
 }
 
@@ -102,7 +158,7 @@ impl Add<&FieldElement> for &FieldElement {
     type Output = FieldElement;
 
     fn add(self, other: &FieldElement) -> FieldElement {
-        FieldElement(self.0.add(&other.0))
+        self.add_loose(other).carry()
     }
 }
 
@@ -128,7 +184,7 @@ impl Sub<&FieldElement> for &FieldElement {
     type Output = FieldElement;
 
     fn sub(self, other: &FieldElement) -> FieldElement {
-        FieldElement(self.0.sub(&other.0))
+        self.sub_loose(other).carry()
     }
 }
 
@@ -154,7 +210,7 @@ impl Mul<&FieldElement> for &FieldElement {
     type Output = FieldElement;
 
     fn mul(self, other: &FieldElement) -> FieldElement {
-        FieldElement(self.0.mul(&other.0))
+        self.relax() * other.relax()
     }
 }
 
@@ -188,7 +244,7 @@ impl Neg for FieldElement {
     type Output = FieldElement;
 
     fn neg(self) -> FieldElement {
-        Self(self.0.neg())
+        self.neg_loose().carry()
     }
 }
 
@@ -260,7 +316,8 @@ impl Field for FieldElement {
     }
 
     fn invert(&self) -> CtOption<Self> {
-        CtOption::from(self.0.invert()).map(Self)
+        CtOption::from(self.to_uint().invert_odd_mod(&MODULUS))
+            .map(|inverse| Self::from_uint(&inverse))
     }
 
     fn sqrt(&self) -> CtOption<Self> {
@@ -275,53 +332,100 @@ impl Field for FieldElement {
 }
 
 impl FieldElement {
-    pub const A_PLUS_TWO_OVER_FOUR: Self = Self(ConstMontyType::new(&U448::from_be_hex(
+    pub const A_PLUS_TWO_OVER_FOUR: Self = Self::from_be_hex(
         "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000098aa",
-    )));
-    pub const DECAF_FACTOR: Self = Self(ConstMontyType::new(&U448::from_be_hex(
+    );
+    pub const DECAF_FACTOR: Self = Self::from_be_hex(
         "22d962fbeb24f7683bf68d722fa26aa0a1f1a7b8a5b8d54b64a2d780968c14ba839a66f4fd6eded260337bf6aa20ce529642ef0f45572736",
-    )));
-    pub const EDWARDS_D: Self = Self(ConstMontyType::new(&U448::from_be_hex(
+    );
+    pub const EDWARDS_D: Self = Self::from_be_hex(
         "fffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffffffffffffffffffffffffffffffffffffffffffffffff6756",
-    )));
-    pub const J: Self = Self(ConstMontyType::new(&U448::from_u64(156326)));
-    pub const MINUS_ONE: Self = Self(ConstMontyType::new(&U448::from_be_hex(
+    );
+    pub const J: Self = Self::from_u64(156326);
+    pub const MINUS_ONE: Self = Self::from_be_hex(
         "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffffffffffffffffffffffffffffffffffffffffffffffffffffe",
-    )));
-    pub const NEG_EDWARDS_D: Self = Self(ConstMontyType::new(&U448::from_be_hex(
+    );
+    pub const NEG_EDWARDS_D: Self = Self::from_be_hex(
         "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000098a9",
-    )));
-    pub const NEG_FOUR_TIMES_TWISTED_D: Self = Self(ConstMontyType::new(&U448::from_be_hex(
+    );
+    pub const NEG_FOUR_TIMES_TWISTED_D: Self = Self::from_be_hex(
         "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000262a8",
-    )));
-    pub const ONE: Self = Self(ConstMontyType::new(&U448::ONE));
-    pub const TWO: Self = Self(ConstMontyType::new(&U448::from_u64(2)));
-    pub const TWISTED_D: Self = Self(ConstMontyType::new(&U448::from_be_hex(
+    );
+    pub const ONE: Self = Self::from_u64(1);
+    pub const TWO: Self = Self::from_u64(2);
+    pub const TWISTED_D: Self = Self::from_be_hex(
         "fffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffffffffffffffffffffffffffffffffffffffffffffffff6755",
-    )));
-    pub const TWO_TIMES_TWISTED_D: Self = Self(ConstMontyType::new(&U448::from_be_hex(
+    );
+    pub const TWO_TIMES_TWISTED_D: Self = Self::from_be_hex(
         "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffffffffffffffffffffffffffffffffffffffffffffffffeceab",
-    )));
-    pub const Z: Self = Self(ConstMontyType::new(&U448::from_be_hex(
+    );
+    pub const Z: Self = Self::from_be_hex(
         "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffffffffffffffffffffffffffffffffffffffffffffffffffffe",
-    )));
-    pub const ZERO: Self = Self(ConstMontyType::new(&U448::ZERO));
+    );
+    pub const ZERO: Self = Self::from_u64(0);
+
+    pub(crate) const fn from_be_hex(hex: &str) -> Self {
+        Self::from_uint(&U448::from_be_hex(hex))
+    }
+
+    pub(crate) const fn from_u64(integer: u64) -> Self {
+        Self::from_uint(&U448::from_u64(integer))
+    }
+
+    const fn from_uint(integer: &U448) -> Self {
+        let encoding = integer.to_le_bytes();
+        let mut bytes = [0u8; 56];
+        let mut index = 0;
+        while index < bytes.len() {
+            bytes[index] = encoding.as_slice()[index];
+            index += 1;
+        }
+        Self::from_bytes(&bytes)
+    }
+
+    fn to_uint(self) -> U448 {
+        U448::from_le_slice(&self.to_bytes())
+    }
+
+    pub(crate) const fn relax(&self) -> LooseFieldElement {
+        let mut loose = fiat_p448_loose_field_element([0; LIMBS]);
+        fiat_p448_relax(&mut loose, &self.0);
+        LooseFieldElement(loose)
+    }
+
+    pub(crate) fn add_loose(&self, other: &Self) -> LooseFieldElement {
+        let mut sum = fiat_p448_loose_field_element([0; LIMBS]);
+        fiat_p448_add(&mut sum, &self.0, &other.0);
+        LooseFieldElement(sum)
+    }
+
+    pub(crate) fn sub_loose(&self, other: &Self) -> LooseFieldElement {
+        let mut difference = fiat_p448_loose_field_element([0; LIMBS]);
+        fiat_p448_sub(&mut difference, &self.0, &other.0);
+        LooseFieldElement(difference)
+    }
+
+    pub(crate) fn neg_loose(&self) -> LooseFieldElement {
+        let mut negation = fiat_p448_loose_field_element([0; LIMBS]);
+        fiat_p448_opp(&mut negation, &self.0);
+        LooseFieldElement(negation)
+    }
 
     pub fn is_negative(&self) -> Choice {
-        self.0.retrieve().is_odd().into()
+        Choice::from(self.to_bytes()[0] & 1)
     }
 
     pub fn is_zero(&self) -> Choice {
-        self.0.is_zero().into()
+        self.ct_eq(&Self::ZERO)
     }
 
     /// Inverts a field element
     pub fn invert(&self) -> Self {
-        Self(self.0.invert().unwrap_or_default())
+        Field::invert(self).unwrap_or(Self::ZERO)
     }
 
     pub fn square(&self) -> Self {
-        Self(self.0.square())
+        self.relax().square()
     }
 
     /// Squares a field element  `n` times
@@ -336,7 +440,7 @@ impl FieldElement {
     }
 
     pub fn is_square(&self) -> Choice {
-        !Choice::from(self.0.jacobi_symbol().is_minus_one())
+        self.inverse_square_root().1 | self.is_zero()
     }
 
     pub fn unchecked_sqrt(&self) -> FieldElement {
@@ -357,7 +461,7 @@ impl FieldElement {
 
     pub fn to_bytes(self) -> [u8; 56] {
         let mut bytes = [0u8; 56];
-        bytes.copy_from_slice(&self.0.retrieve().to_le_bytes()[..56]);
+        fiat_p448_to_bytes(&mut bytes, &self.0);
         bytes
     }
 
@@ -367,22 +471,25 @@ impl FieldElement {
         bytes
     }
 
-    pub fn from_bytes(bytes: &[u8; 56]) -> Self {
-        Self(ConstMontyType::new(&U448::from_le_slice(bytes)))
+    pub const fn from_bytes(bytes: &[u8; 56]) -> Self {
+        let mut limbs = fiat_p448_tight_field_element([0; LIMBS]);
+        fiat_p448_from_bytes(&mut limbs, bytes);
+        Self(limbs)
     }
 
     pub fn from_bytes_extended(bytes: &[u8; 57]) -> Self {
-        Self(ConstMontyType::new(&U448::from_le_slice(&bytes[..56])))
+        let mut repr = [0u8; 56];
+        repr.copy_from_slice(&bytes[..56]);
+        Self::from_bytes(&repr)
     }
 
     pub fn from_repr(bytes: &[u8; 56]) -> CtOption<Self> {
-        let integer = U448::from_le_slice(bytes);
-        let is_some = integer.ct_lt(MODULUS::PARAMS.modulus());
-        CtOption::new(Self(ConstMontyType::new(&integer)), is_some)
+        let is_some = U448::from_le_slice(bytes).ct_lt(&MODULUS);
+        CtOption::new(Self::from_bytes(bytes), is_some)
     }
 
     pub fn double(&self) -> Self {
-        Self(self.0.double())
+        self + self
     }
 
     /// Computes the inverse square root of a field element
@@ -435,7 +542,10 @@ impl FieldElement {
     }
 
     pub(crate) fn div_by_2(&self) -> FieldElement {
-        Self(self.0.div_by_2())
+        const HALF: FieldElement = FieldElement::from_be_hex(
+            "7fffffffffffffffffffffffffffffffffffffffffffffffffffffff80000000000000000000000000000000000000000000000000000000",
+        );
+        self * HALF
     }
 
     pub(crate) fn map_to_curve_elligator2(&self) -> AffinePoint {
@@ -464,8 +574,7 @@ impl FieldElement {
     // See https://www.shiftleft.org/papers/decaf/decaf.pdf#section.A.3.
     // Implementation copied from <https://sourceforge.net/p/ed448goldilocks/code/ci/e5cc6240690d3ffdfcbdb1e4e851954b789cd5d9/tree/src/per_curve/elligator.tmpl.c#l28>.
     pub(crate) fn map_to_curve_decaf448(&self) -> TwistedExtendedPoint {
-        const ONE_MINUS_TWO_D: FieldElement =
-            FieldElement(ConstMontyType::new(&U448::from_u64(78163)));
+        const ONE_MINUS_TWO_D: FieldElement = FieldElement::from_u64(78163);
 
         let r = -self.square();
 
@@ -513,7 +622,72 @@ mod tests {
     use elliptic_curve::consts::U32;
     use hash2curve::{ExpandMsg, ExpandMsgXof, Expander};
     use hex_literal::hex;
+    use proptest::property_test;
+    use rand_core::{Rng, SeedableRng};
     use shake::Shake256;
+
+    const P: NonZero<U448> = NonZero::<U448>::new_unwrap(U448::from_be_hex(
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    ));
+
+    fn le_bytes(integer: &U448) -> [u8; 56] {
+        let mut bytes = [0u8; 56];
+        bytes.copy_from_slice(&integer.to_le_bytes()[..56]);
+        bytes
+    }
+
+    /// Integers at the limits of the limbs and of the modulus, also above the modulus.
+    fn edge_values() -> [[u8; 56]; 14] {
+        let bit = |position: u32| U448::ONE.shl_vartime(position);
+        [
+            U448::ZERO,
+            U448::ONE,
+            bit(1),
+            bit(56).wrapping_sub(&U448::ONE),
+            bit(56),
+            bit(224).wrapping_sub(&U448::ONE),
+            bit(224),
+            bit(224).wrapping_add(&U448::ONE),
+            bit(447),
+            P.shr_vartime(1),
+            P.wrapping_sub(&U448::ONE),
+            *P,
+            P.wrapping_add(&U448::ONE),
+            U448::MAX,
+        ]
+        .map(|integer| le_bytes(&integer))
+    }
+
+    fn integer(bytes: &[u8; 56]) -> U448 {
+        U448::from_le_slice(bytes).rem_vartime(&P)
+    }
+
+    fn value(element: FieldElement) -> U448 {
+        U448::from_le_slice(&element.to_bytes())
+    }
+
+    fn product(lhs: &U448, rhs: &U448) -> U448 {
+        U448::rem_wide_vartime(lhs.widening_mul(rhs), &P)
+    }
+
+    fn random_bytes(rng: &mut impl Rng) -> [u8; 56] {
+        let mut bytes = [0u8; 56];
+        rng.fill_bytes(&mut bytes);
+        bytes
+    }
+
+    fn assert_arithmetic_matches_the_integers(lhs_bytes: &[u8; 56], rhs_bytes: &[u8; 56]) {
+        let lhs = FieldElement::from_bytes(lhs_bytes);
+        let rhs = FieldElement::from_bytes(rhs_bytes);
+        let (x, y) = (integer(lhs_bytes), integer(rhs_bytes));
+
+        assert_eq!(value(lhs + rhs), x.add_mod(&y, &P));
+        assert_eq!(value(lhs - rhs), x.sub_mod(&y, &P));
+        assert_eq!(value(lhs * rhs), product(&x, &y));
+        assert_eq!(value(-lhs), x.neg_mod(&P));
+        assert_eq!(value(lhs.square()), product(&x, &x));
+        assert_eq!(value(lhs.double()), x.add_mod(&x, &P));
+    }
 
     fn assert_from_okm(dst: &[u8], msgs: &[(&[u8], [u8; 56], [u8; 56])]) {
         for (msg, expected_u0, expected_u1) in msgs {
@@ -599,5 +773,251 @@ mod tests {
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         ]);
         assert_eq!(three, nine.unchecked_sqrt());
+    }
+
+    /// The field must give the results of the integers modulo p for each input, also for the
+    /// inputs that are not reduced and for the limits of the limbs.
+    #[test]
+    fn arithmetic_matches_the_integers_on_edge_values() {
+        for lhs in &edge_values() {
+            for rhs in &edge_values() {
+                assert_arithmetic_matches_the_integers(lhs, rhs);
+            }
+        }
+    }
+
+    #[property_test]
+    fn arithmetic_matches_the_integers(lhs: [u8; 56], rhs: [u8; 56]) {
+        assert_arithmetic_matches_the_integers(&lhs, &rhs);
+    }
+
+    /// The result of one operation is the input of the next one, so the internal form of an
+    /// element must stay valid over many operations.
+    #[test]
+    fn operation_chains_match_the_integers() {
+        let mut rng = chacha20::ChaCha8Rng::seed_from_u64(448);
+        let mut element = FieldElement::ONE;
+        let mut expected = U448::ONE;
+
+        for step in 0..4000 {
+            let bytes = match rng.next_u32() % 4 {
+                0 => edge_values()[rng.next_u32() as usize % edge_values().len()],
+                _ => random_bytes(&mut rng),
+            };
+            let (operand, operand_integer) = (FieldElement::from_bytes(&bytes), integer(&bytes));
+
+            (element, expected) = match rng.next_u32() % 7 {
+                0 => (element + operand, expected.add_mod(&operand_integer, &P)),
+                1 => (element - operand, expected.sub_mod(&operand_integer, &P)),
+                2 => (operand - element, operand_integer.sub_mod(&expected, &P)),
+                3 => (element * operand, product(&expected, &operand_integer)),
+                4 => (element.square(), product(&expected, &expected)),
+                5 => (-element, expected.neg_mod(&P)),
+                _ => (element.double(), expected.add_mod(&expected, &P)),
+            };
+            assert_eq!(value(element), expected, "step {step}");
+        }
+    }
+
+    /// `to_bytes` is the encoding of points, so it must give the reduced integer.
+    #[test]
+    fn bytes_are_reduced() {
+        for bytes in &edge_values() {
+            let element = FieldElement::from_bytes(bytes);
+            assert_eq!(element.to_bytes(), le_bytes(&integer(bytes)));
+
+            let mut extended = [0xff; 57];
+            extended[..56].copy_from_slice(bytes);
+            assert_eq!(FieldElement::from_bytes_extended(&extended), element);
+            assert_eq!(element.to_bytes_extended()[..56], element.to_bytes());
+            assert_eq!(element.to_bytes_extended()[56], 0);
+        }
+    }
+
+    /// The decoders reject the encodings that are not canonical through `from_repr`.
+    #[test]
+    fn from_repr_accepts_only_reduced_bytes() {
+        for bytes in &edge_values() {
+            let reduced = U448::from_le_slice(bytes) < *P;
+            let element = FieldElement::from_repr(bytes);
+            assert_eq!(bool::from(element.is_some()), reduced);
+            if reduced {
+                assert_eq!(element.unwrap().to_bytes(), *bytes);
+            }
+        }
+    }
+
+    /// One field value can have more than one internal form. The comparisons and the sign must
+    /// use the value, because the point encodings and the on-curve checks depend on them.
+    #[test]
+    fn comparisons_use_the_reduced_value() {
+        let modulus = FieldElement::from_bytes(&le_bytes(&P));
+        let modulus_plus_one = FieldElement::from_bytes(&le_bytes(&P.wrapping_add(&U448::ONE)));
+        let zeros = [
+            modulus,
+            FieldElement::ZERO - FieldElement::ZERO,
+            FieldElement::MINUS_ONE + FieldElement::ONE,
+            -FieldElement::ZERO,
+            FieldElement::ONE - modulus_plus_one,
+        ];
+        let ones = [
+            modulus_plus_one,
+            FieldElement::MINUS_ONE + FieldElement::TWO,
+            -FieldElement::MINUS_ONE,
+            FieldElement::MINUS_ONE.square(),
+        ];
+
+        for zero in zeros {
+            assert_eq!(zero, FieldElement::ZERO);
+            assert!(bool::from(zero.is_zero()));
+            assert!(!bool::from(zero.is_negative()));
+            assert_ne!(zero, FieldElement::ONE);
+        }
+        for one in ones {
+            assert_eq!(one, FieldElement::ONE);
+            assert!(!bool::from(one.is_zero()));
+            assert!(bool::from(one.is_negative()));
+        }
+        assert!(!bool::from(FieldElement::MINUS_ONE.is_negative()));
+        assert!(bool::from((-FieldElement::TWO).is_negative()));
+    }
+
+    /// The text forms print the reduced integer in big endian order.
+    #[test]
+    #[cfg(feature = "alloc")]
+    fn text_forms_print_the_reduced_integer() {
+        use alloc::format;
+
+        const DECAF_FACTOR: &str = "22d962fbeb24f7683bf68d722fa26aa0a1f1a7b8a5b8d54b64a2d780968c14ba839a66f4fd6eded260337bf6aa20ce529642ef0f45572736";
+        let element = FieldElement::DECAF_FACTOR;
+        assert_eq!(format!("{element}"), DECAF_FACTOR);
+        assert_eq!(format!("{element:x}"), DECAF_FACTOR);
+        assert_eq!(format!("{element:X}"), DECAF_FACTOR.to_uppercase());
+        assert_eq!(
+            format!("{element:?}"),
+            format!("FieldElement({DECAF_FACTOR})")
+        );
+
+        let modulus_plus_one = FieldElement::from_bytes(&le_bytes(&P.wrapping_add(&U448::ONE)));
+        assert_eq!(format!("{modulus_plus_one}"), format!("{:0>112}", 1));
+
+        let loose_one = FieldElement::MINUS_ONE.add_loose(&FieldElement::TWO);
+        assert_eq!(
+            format!("{loose_one:?}"),
+            format!("LooseFieldElement({:0>112})", 1)
+        );
+    }
+
+    /// A wrong byte order or a wrong reduction of a constant gives another curve.
+    #[test]
+    fn constants_have_their_values() {
+        let small = |integer: u64| FieldElement::from_bytes(&le_bytes(&U448::from_u64(integer)));
+
+        assert_eq!(FieldElement::ZERO.to_bytes(), [0; 56]);
+        assert_eq!(FieldElement::default().to_bytes(), [0; 56]);
+        assert_eq!(FieldElement::ONE, small(1));
+        assert_eq!(FieldElement::TWO, small(2));
+        assert_eq!(FieldElement::MINUS_ONE, -small(1));
+        assert_eq!(FieldElement::Z, -small(1));
+        assert_eq!(FieldElement::J, small(156326));
+        assert_eq!(FieldElement::A_PLUS_TWO_OVER_FOUR, small(39082));
+        assert_eq!(FieldElement::EDWARDS_D, -small(39081));
+        assert_eq!(FieldElement::NEG_EDWARDS_D, small(39081));
+        assert_eq!(FieldElement::TWISTED_D, -small(39082));
+        assert_eq!(FieldElement::TWO_TIMES_TWISTED_D, -small(78164));
+        assert_eq!(FieldElement::NEG_FOUR_TIMES_TWISTED_D, small(156328));
+
+        let mut decaf_factor = hex!(
+            "22d962fbeb24f7683bf68d722fa26aa0a1f1a7b8a5b8d54b64a2d780968c14ba839a66f4fd6eded260337bf6aa20ce529642ef0f45572736"
+        );
+        decaf_factor.reverse();
+        assert_eq!(FieldElement::DECAF_FACTOR.to_bytes(), decaf_factor);
+    }
+
+    /// The affine conversions divide by Z, and zero has no inverse.
+    #[test]
+    fn invert_gives_the_inverse() {
+        let mut rng = chacha20::ChaCha8Rng::seed_from_u64(1);
+        let random = core::array::from_fn::<_, 16, _>(|_| random_bytes(&mut rng));
+
+        for bytes in edge_values().iter().chain(&random) {
+            let element = FieldElement::from_bytes(bytes);
+            let inverse = element.invert();
+
+            if integer(bytes) == U448::ZERO {
+                assert_eq!(inverse, FieldElement::ZERO);
+                assert!(bool::from(Field::invert(&element).is_none()));
+            } else {
+                assert_eq!(element * inverse, FieldElement::ONE);
+                assert_eq!(Field::invert(&element).unwrap(), inverse);
+            }
+        }
+    }
+
+    /// The decoders of points use the square roots and the residue checks, and -1 is not a
+    /// square because p = 3 mod 4.
+    #[test]
+    fn square_roots_of_squares_and_of_non_squares() {
+        let mut rng = chacha20::ChaCha8Rng::seed_from_u64(2);
+        let random = core::array::from_fn::<_, 16, _>(|_| random_bytes(&mut rng));
+
+        for bytes in edge_values().iter().chain(&random) {
+            let element = FieldElement::from_bytes(bytes);
+            let square = element.square();
+
+            assert!(bool::from(square.is_square()));
+            assert_eq!(Field::sqrt(&square).unwrap().square(), square);
+
+            let (inverse_root, is_residue) = square.inverse_square_root();
+            let other = FieldElement::from_bytes(&random_bytes(&mut rng));
+            let (ratio_root, ratio_is_square) = FieldElement::sqrt_ratio(&(square * other), &other);
+
+            if integer(bytes) == U448::ZERO {
+                assert_eq!(inverse_root, FieldElement::ZERO);
+                assert!(!bool::from(is_residue));
+                assert_eq!(ratio_root, FieldElement::ZERO);
+                assert!(bool::from(ratio_is_square));
+                continue;
+            }
+
+            assert!(bool::from(is_residue));
+            assert_eq!(inverse_root.square() * square, FieldElement::ONE);
+            assert!(bool::from(ratio_is_square));
+            assert_eq!(ratio_root.square(), square);
+
+            let non_square = -square;
+            assert!(!bool::from(non_square.is_square()));
+            assert!(bool::from(Field::sqrt(&non_square).is_none()));
+            assert!(!bool::from(non_square.inverse_square_root().1));
+            assert!(!bool::from(
+                FieldElement::sqrt_ratio(&non_square, &FieldElement::ONE).1
+            ));
+        }
+    }
+
+    /// The isogeny formulas divide by 2.
+    #[test]
+    fn div_by_2_halves() {
+        let mut rng = chacha20::ChaCha8Rng::seed_from_u64(3);
+        let random = core::array::from_fn::<_, 16, _>(|_| random_bytes(&mut rng));
+
+        for bytes in edge_values().iter().chain(&random) {
+            let element = FieldElement::from_bytes(bytes);
+            assert_eq!(element.div_by_2().double(), element);
+        }
+        let half = P.shr_vartime(1).wrapping_add(&U448::ONE);
+        assert_eq!(FieldElement::ONE.div_by_2().to_bytes(), le_bytes(&half));
+    }
+
+    /// A select that takes only a part of the limbs mixes two values.
+    #[test]
+    fn select_takes_one_of_the_two_values() {
+        let first = FieldElement::from_bytes(&[0xa5; 56]);
+        let second = FieldElement::from_bytes(&[0x5a; 56]);
+
+        let selected = FieldElement::conditional_select(&first, &second, Choice::from(0));
+        assert_eq!(selected.to_bytes(), first.to_bytes());
+        let selected = FieldElement::conditional_select(&first, &second, Choice::from(1));
+        assert_eq!(selected.to_bytes(), second.to_bytes());
     }
 }

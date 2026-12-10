@@ -461,6 +461,7 @@ dependencies = [
  "criterion",
  "ed448",
  "elliptic-curve",
+ "fiat-crypto",
  "getrandom 0.4.4",
  "hash2curve",
  "hex",

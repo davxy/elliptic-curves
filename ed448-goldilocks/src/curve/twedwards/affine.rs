@@ -67,8 +67,8 @@ impl AffinePoint {
             X: self.x,
             Y: self.y,
             Z: FieldElement::ONE,
-            T1: self.x,
-            T2: self.y,
+            T1: self.x.relax(),
+            T2: self.y.relax(),
         }
     }
 
@@ -127,8 +127,8 @@ impl AffineNielsPoint {
             X: self.y_plus_x - self.y_minus_x,
             Y: self.y_minus_x + self.y_plus_x,
             Z: FieldElement::ONE,
-            T1: self.y_plus_x,
-            T2: self.y_minus_x,
+            T1: self.y_plus_x.relax(),
+            T2: self.y_minus_x.relax(),
         }
     }
 }

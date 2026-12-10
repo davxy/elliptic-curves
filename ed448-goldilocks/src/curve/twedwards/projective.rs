@@ -59,8 +59,8 @@ impl ProjectiveNielsPoint {
             X: self.Z * A,
             Y: self.Z * B,
             Z: self.Z.square(),
-            T1: B,
-            T2: A,
+            T1: B.relax(),
+            T2: A.relax(),
         }
     }
 }

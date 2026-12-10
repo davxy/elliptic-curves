@@ -10,7 +10,10 @@ use core::{
 use elliptic_curve::{
     CurveArithmetic, Generate, PrimeField,
     array::{Array, ArraySize, typenum::Prod},
-    bigint::{Limb, U448, U896, Word, modular::Retrieve},
+    bigint::{
+        Limb, U448, U896, Word, const_monty_params,
+        modular::{ConstMontyForm, Retrieve},
+    },
     consts::U2,
     ctutils::{self, CtSelect},
     ff::{Field, helpers},
@@ -49,10 +52,15 @@ pub trait CurveWithScalar: 'static + CurveArithmetic + Send + Sync {
     fn to_repr(scalar: &Scalar<Self>) -> ScalarBytes<Self>;
 }
 
-/// The order of the scalar field
-pub const ORDER: Odd<U448> = Odd::<U448>::from_be_hex(
-    "3fffffffffffffffffffffffffffffffffffffffffffffffffffffff7cca23e9c44edb49aed63690216cc2728dc58f552378c292ab5844f3",
+const_monty_params!(
+    OrderParams,
+    U448,
+    "3fffffffffffffffffffffffffffffffffffffffffffffffffffffff7cca23e9c44edb49aed63690216cc2728dc58f552378c292ab5844f3"
 );
+type MontyScalar = ConstMontyForm<OrderParams, { U448::LIMBS }>;
+
+/// The order of the scalar field
+pub const ORDER: Odd<U448> = MontyScalar::MODULUS;
 /// The order of the scalar field
 const ORDER_MINUS_ONE: U448 = ORDER.as_ref().wrapping_sub(&U448::ONE);
 const HALF_ORDER: U448 = ORDER.as_ref().shr_vartime(1);
@@ -655,15 +663,16 @@ impl<C: CurveWithScalar> Scalar<C> {
     /// Compute `self` * `rhs` mod ℓ
     #[must_use]
     pub const fn multiply(&self, rhs: &Self) -> Self {
-        let wide_value = self.scalar.widening_mul(&rhs.scalar);
-        Self::new(U448::rem_wide_vartime(wide_value, ORDER.as_nz_ref()))
+        // Only `self` goes to the Montgomery form, so the product is in the plain form again.
+        let lhs = MontyScalar::new(&self.scalar);
+        let rhs = MontyScalar::from_montgomery(rhs.scalar);
+        Self::new(MontyScalar::mul(&lhs, &rhs).to_montgomery())
     }
 
     /// Square this scalar
     #[must_use]
     pub const fn square(&self) -> Self {
-        let value = self.scalar.widening_square();
-        Self::new(U448::rem_wide_vartime(value, ORDER.as_nz_ref()))
+        self.multiply(self)
     }
 
     /// Is this scalar equal to zero?
